@@ -20,3 +20,7 @@ phases/private/
 
 # macOS
 .DS_Store
+
+# Personal planning and todo notes (do not commit)
+PLAN.md
+TODO.md

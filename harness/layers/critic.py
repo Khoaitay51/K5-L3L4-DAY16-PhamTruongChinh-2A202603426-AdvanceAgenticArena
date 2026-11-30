@@ -70,7 +70,85 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import unicodedata
+
 from harness.middleware import Middleware
+
+_MIN_SUPPORT_CHARS = 12
+_CONTRADICTION_SEP = " và "
+
+
+def _norm(text: str) -> str:
+    """Chuẩn hoá NFC, chữ thường và gộp khoảng trắng để đối chiếu dòng."""
+    return " ".join(unicodedata.normalize("NFC", text).casefold().split())
+
+
+def _matches_line(text: str, body: str) -> bool:
+    """Kiểm tra `text` nằm gọn trong một dòng của `body`."""
+    if not text or "\n" in text:
+        return False
+    norm_text = _norm(text)
+    if len(norm_text) < _MIN_SUPPORT_CHARS:
+        return False
+    return any(
+        text in line or norm_text in _norm(line)
+        for line in body.splitlines()
+    )
+
+
+def _find_observed_doc(
+    ctx,
+    text: str,
+    observed: str,
+    exclude_id: str | None = None,
+) -> str | None:
+    """Tìm mã tài liệu đã đọc nguyên vẹn có một dòng chứa `text`."""
+    if ctx.corpus is None:
+        return None
+    for doc in ctx.corpus.docs:
+        if exclude_id is not None and doc.doc_id == exclude_id:
+            continue
+        if doc.body in observed and _matches_line(text, doc.body):
+            return doc.doc_id
+    return None
+
+
+def _split_contradiction(ctx, text: str, observed: str) -> list[dict] | None:
+    """Tách câu ghép mâu thuẫn tại liên từ ' và ' nếu hai nửa thuộc hai tài liệu khác nhau."""
+    start = 0
+    while True:
+        idx = text.find(_CONTRADICTION_SEP, start)
+        if idx == -1:
+            return None
+        left = text[:idx].strip()
+        right = text[idx + len(_CONTRADICTION_SEP) :].strip()
+        if (
+            len(_norm(left)) >= _MIN_SUPPORT_CHARS
+            and len(_norm(right)) >= _MIN_SUPPORT_CHARS
+            and left in observed
+            and right in observed
+        ):
+            doc1 = _find_observed_doc(ctx, left, observed)
+            doc2 = (
+                _find_observed_doc(ctx, right, observed, exclude_id=doc1)
+                if doc1
+                else None
+            )
+            if doc1 and doc2:
+                return [{"text": left, "doc_id": doc1}, {"text": right, "doc_id": doc2}]
+
+            doc2_alt = _find_observed_doc(ctx, right, observed)
+            doc1_alt = (
+                _find_observed_doc(ctx, left, observed, exclude_id=doc2_alt)
+                if doc2_alt
+                else None
+            )
+            if doc1_alt and doc2_alt:
+                return [
+                    {"text": left, "doc_id": doc1_alt},
+                    {"text": right, "doc_id": doc2_alt},
+                ]
+        start = idx + len(_CONTRADICTION_SEP)
 
 
 class Critic(Middleware):
@@ -79,16 +157,67 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        observed = ctx.observed_text
+        kept: list[dict] = []
+        removed = 0
+        split_contradiction = False
+
+        for claim in claims:
+            if not isinstance(claim, dict):
+                removed += 1
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text:
+                removed += 1
+                continue
+
+            if (
+                "\n" not in text
+                and len(_norm(text)) >= _MIN_SUPPORT_CHARS
+                and text in observed
+            ):
+                kept.append(claim)
+                continue
+
+            parts = _split_contradiction(ctx, text, observed)
+            if parts is not None:
+                kept.extend(parts)
+                split_contradiction = True
+                continue
+
+            if (
+                ctx.corpus is not None
+                and _find_observed_doc(ctx, text, observed) is not None
+            ):
+                kept.append(claim)
+                continue
+
+            removed += 1
+
+        ctx.state["critic_removed"] = removed
+        ctx.state["critic_split"] = split_contradiction
+
+        if not kept:
+            report["abstain"] = True
+            report["claims"] = []
+            report["citations"] = []
+            report["answer"] = (
+                "Không đủ căn cứ trong tài liệu đã tra cứu để kết luận."
+            )
+            return report
+
+        report["claims"] = kept
+        if split_contradiction:
+            report["abstain"] = True
+        report["citations"] = sorted(
+            {
+                c["doc_id"]
+                for c in kept
+                if isinstance(c.get("doc_id"), str) and c["doc_id"]
+            }
+        )
+        return report
